@@ -110,11 +110,11 @@ export default function Sidebar({
         <div className="sidebar-footer-card">
           <div className="sidebar-footer-header">
             <span className="sidebar-footer-title">Mediflow Studio</span>
-            <span className="sidebar-milestone-badge">UI Preview</span>
+            <span className="sidebar-milestone-badge">Inspector</span>
           </div>
           <p className="sidebar-footer-copy">
-            Configure video and audio jobs. Processing engine and persistence connect in later
-            milestones.
+            Inspect official YouTube metadata and local media via FFprobe. Conversion queues launch
+            in Milestone 6.
           </p>
           <div className="sidebar-health-line">
             <span className={`health-dot ${healthState.status}`} aria-hidden="true" />

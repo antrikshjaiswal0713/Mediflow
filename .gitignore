@@ -4,6 +4,13 @@ venv/
 __pycache__/
 *.py[cod]
 *$py.class
+.pytest_cache/
+
+# Runtime Storage & Local Databases
+storage/*
+!storage/.gitkeep
+*.db
+*.sqlite3
 
 # Environment & Secrets
 .env

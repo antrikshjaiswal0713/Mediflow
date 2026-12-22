@@ -94,7 +94,7 @@ export default function Header({
                 No notifications yet. Job completion and error alerts will appear here once
                 background processing is connected.
               </p>
-              <p className="popover-meta">UI preview state • Milestone 4</p>
+              <p className="popover-meta">UI preview state • Milestone 5</p>
             </div>
           )}
         </div>

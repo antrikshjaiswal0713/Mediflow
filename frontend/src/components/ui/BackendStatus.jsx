@@ -2,6 +2,7 @@ import { AlertCircle, CheckCircle2, Loader2, RefreshCw } from "lucide-react";
 
 export default function BackendStatus({ healthState, onRetry }) {
   const { status, data, error } = healthState;
+  const capabilities = data?.capabilities;
 
   return (
     <section
@@ -27,12 +28,35 @@ export default function BackendStatus({ healthState, onRetry }) {
           </div>
 
           <p className="backend-status-detail">
-            {status === "loading" && "Checking health endpoint at http://127.0.0.1:8000/api/health..."}
+            {status === "loading" && "Checking backend readiness at /api/health..."}
             {status === "connected" &&
-              `${data?.service ?? "Mediflow Backend"} • v${data?.version ?? "0.1.0"} ready for health verification.`}
+              `${data?.service ?? "Mediflow Backend"} • v${data?.version ?? "0.2.0"} ready.`}
             {status === "error" &&
-              `${error || "Unable to connect to Mediflow backend"}. Start the FastAPI server or retry when available.`}
+              `${error || "Unable to connect to Mediflow backend"} Start the FastAPI server or retry when available.`}
           </p>
+
+          {status === "connected" && capabilities && (
+            <div className="backend-capabilities" aria-label="Backend capabilities">
+              <span className="capability-pill">
+                YouTube oEmbed: {capabilities.youtube_oembed ? "Ready" : "Unavailable"}
+              </span>
+              <span
+                className={`capability-pill ${capabilities.ffprobe ? "ready" : "warn"}`}
+              >
+                FFprobe: {capabilities.ffprobe ? "Available" : "Unavailable"}
+              </span>
+              <span
+                className={`capability-pill ${capabilities.ffmpeg ? "ready" : "warn"}`}
+              >
+                FFmpeg: {capabilities.ffmpeg ? "Available" : "Unavailable"}
+              </span>
+              {capabilities.max_upload_mb && (
+                <span className="capability-pill">
+                  Max Upload: {capabilities.max_upload_mb} MB
+                </span>
+              )}
+            </div>
+          )}
         </div>
       </div>
 

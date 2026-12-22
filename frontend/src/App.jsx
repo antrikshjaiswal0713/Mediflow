@@ -1,74 +1,47 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
   Clock,
+  Download,
   FolderOpen,
   History,
   Layers,
   Loader2,
   Music2,
+  RefreshCw,
   Video,
+  X,
 } from "lucide-react";
 import Header from "./components/layout/Header";
 import Sidebar from "./components/layout/Sidebar";
 import MediaWorkspace from "./components/media/MediaWorkspace";
 import BackendStatus from "./components/ui/BackendStatus";
 import StatusCard from "./components/ui/StatusCard";
-import { getBackendHealth } from "./services/api";
+import { cancelJob, downloadJobOutput, getBackendHealth, listJobs } from "./services/api";
+import { isTerminalJobStatus } from "./utils/jobPolling";
 import "./App.css";
-
-const SUMMARY_CARDS = [
-  {
-    title: "Total jobs",
-    value: "—",
-    note: "Awaiting database integration",
-    icon: Layers,
-    tone: "navy",
-  },
-  {
-    title: "Completed jobs",
-    value: "—",
-    note: "Populates after processing launches",
-    icon: CheckCircle2,
-    tone: "teal",
-  },
-  {
-    title: "Processing jobs",
-    value: "—",
-    note: "Worker queue inactive in UI preview",
-    icon: Loader2,
-    tone: "blue",
-  },
-  {
-    title: "Failed jobs",
-    value: "—",
-    note: "No execution errors recorded",
-    icon: AlertTriangle,
-    tone: "slate",
-  },
-];
 
 const SECTION_META = {
   overview: {
     title: "Welcome to Mediflow",
     subtitle:
-      "Everything media. One flow. Monitor backend readiness and configure video or audio jobs from a single workspace.",
+      "Everything media. One flow. Inspect YouTube URLs via official metadata, probe local media, and convert local videos to MP4.",
   },
   "video-studio": {
     title: "Video Studio",
     subtitle:
-      "Prepare video processing jobs in MP4, WebM, or MOV formats using authorized media URLs.",
+      "Inspect local video files via FFprobe and convert supported video uploads into H.264 / AAC MP4 outputs.",
   },
   "audio-studio": {
     title: "Audio Studio",
     subtitle:
-      "Prepare audio processing jobs in MP3, WAV, or AAC formats with consistent quality presets.",
+      "Inspect local audio files via FFprobe. Dedicated audio output conversions launch in a future milestone.",
   },
   "job-history": {
     title: "Job History",
     subtitle:
-      "Review queued, active, and completed jobs once persistent storage and job execution are connected.",
+      "Review persisted conversion jobs, live progress, and completed MP4 downloads scoped to your browser session.",
   },
   settings: {
     title: "Settings",
@@ -76,6 +49,27 @@ const SECTION_META = {
       "Inspect workspace environment details, FastAPI health status, and authorized media guidelines.",
   },
 };
+
+function formatFileSizeShort(bytes) {
+  if (typeof bytes !== "number" || Number.isNaN(bytes) || bytes < 0) {
+    return null;
+  }
+  if (bytes < 1024 * 1024) {
+    return `${(bytes / 1024).toFixed(1)} KB`;
+  }
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function formatDateTime(isoValue) {
+  if (!isoValue) {
+    return "—";
+  }
+  const parsed = new Date(isoValue);
+  if (Number.isNaN(parsed.getTime())) {
+    return "—";
+  }
+  return parsed.toLocaleString();
+}
 
 export default function App() {
   const [activeSection, setActiveSection] = useState("overview");
@@ -86,49 +80,176 @@ export default function App() {
     data: null,
     error: "",
   });
+  const [jobsState, setJobsState] = useState({
+    status: "loading",
+    summary: null,
+    items: [],
+    error: "",
+  });
+  const [cancellingJobId, setCancellingJobId] = useState(null);
+  const [downloadingJobId, setDownloadingJobId] = useState(null);
 
-  const checkHealth = useCallback(async () => {
-    setHealthState((prev) => ({ ...prev, status: "loading", error: "" }));
+  const healthAbortRef = useRef(null);
+  const healthRequestIdRef = useRef(0);
+  const jobsAbortRef = useRef(null);
+  const jobsRequestIdRef = useRef(0);
+
+  const refreshJobs = useCallback(async () => {
+    jobsAbortRef.current?.abort();
+    const controller = new AbortController();
+    jobsAbortRef.current = controller;
+    const requestId = ++jobsRequestIdRef.current;
+
+    setJobsState((prev) => ({
+      ...prev,
+      status: prev.summary ? "loaded" : "loading",
+      error: "",
+    }));
 
     try {
-      const data = await getBackendHealth();
-      setHealthState({
-        status: "connected",
-        data,
-        error: "",
-      });
+      const data = await listJobs({ limit: 20, offset: 0 }, { signal: controller.signal });
+      if (requestId === jobsRequestIdRef.current) {
+        setJobsState({
+          status: "loaded",
+          summary: data.summary ?? null,
+          items: Array.isArray(data.items) ? data.items : [],
+          error: "",
+        });
+      }
     } catch (err) {
-      setHealthState({
-        status: "error",
-        data: null,
-        error: err instanceof Error ? err.message : "Unable to connect to Mediflow backend",
-      });
+      if (err && err.name === "AbortError") {
+        return;
+      }
+      if (requestId === jobsRequestIdRef.current) {
+        setJobsState((prev) => ({
+          ...prev,
+          status: "error",
+          error: err instanceof Error ? err.message : "Unable to load jobs.",
+        }));
+      }
+    } finally {
+      if (jobsAbortRef.current === controller) {
+        jobsAbortRef.current = null;
+      }
     }
   }, []);
 
-  useEffect(() => {
-    let active = true;
+  const checkHealth = useCallback(async () => {
+    healthAbortRef.current?.abort();
+    const controller = new AbortController();
+    healthAbortRef.current = controller;
+    const requestId = ++healthRequestIdRef.current;
 
-    getBackendHealth()
+    setHealthState((prev) => ({ ...prev, status: "loading", error: "" }));
+
+    try {
+      const data = await getBackendHealth({ signal: controller.signal });
+      if (requestId === healthRequestIdRef.current) {
+        setHealthState({
+          status: "connected",
+          data,
+          error: "",
+        });
+        refreshJobs();
+      }
+    } catch (err) {
+      if (err && err.name === "AbortError") {
+        return;
+      }
+      if (requestId === healthRequestIdRef.current) {
+        setHealthState({
+          status: "error",
+          data: null,
+          error: err instanceof Error ? err.message : "Unable to connect to Mediflow backend",
+        });
+      }
+    } finally {
+      if (healthAbortRef.current === controller) {
+        healthAbortRef.current = null;
+      }
+    }
+  }, [refreshJobs]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    healthAbortRef.current = controller;
+    const requestId = ++healthRequestIdRef.current;
+
+    const jobsController = new AbortController();
+    jobsAbortRef.current = jobsController;
+    const jobsReqId = ++jobsRequestIdRef.current;
+
+    getBackendHealth({ signal: controller.signal })
       .then((data) => {
-        if (active) {
+        if (requestId === healthRequestIdRef.current) {
           setHealthState({ status: "connected", data, error: "" });
         }
       })
       .catch((err) => {
-        if (active) {
+        if (err && err.name === "AbortError") {
+          return;
+        }
+        if (requestId === healthRequestIdRef.current) {
           setHealthState({
             status: "error",
             data: null,
             error: err instanceof Error ? err.message : "Unable to connect to Mediflow backend",
           });
         }
+      })
+      .finally(() => {
+        if (healthAbortRef.current === controller) {
+          healthAbortRef.current = null;
+        }
+      });
+
+    listJobs({ limit: 20, offset: 0 }, { signal: jobsController.signal })
+      .then((data) => {
+        if (jobsReqId === jobsRequestIdRef.current) {
+          setJobsState({
+            status: "loaded",
+            summary: data.summary ?? null,
+            items: Array.isArray(data.items) ? data.items : [],
+            error: "",
+          });
+        }
+      })
+      .catch((err) => {
+        if (err && err.name === "AbortError") {
+          return;
+        }
+        if (jobsReqId === jobsRequestIdRef.current) {
+          setJobsState({
+            status: "error",
+            summary: null,
+            items: [],
+            error: err instanceof Error ? err.message : "Unable to load jobs.",
+          });
+        }
+      })
+      .finally(() => {
+        if (jobsAbortRef.current === jobsController) {
+          jobsAbortRef.current = null;
+        }
       });
 
     return () => {
-      active = false;
+      controller.abort();
+      jobsController.abort();
     };
   }, []);
+
+  const hasActiveHistoryJobs = jobsState.items.some((job) => !isTerminalJobStatus(job.status));
+
+  useEffect(() => {
+    if (!hasActiveHistoryJobs) {
+      return undefined;
+    }
+    const timer = setInterval(() => {
+      refreshJobs();
+    }, 1200);
+    return () => clearInterval(timer);
+  }, [hasActiveHistoryJobs, refreshJobs]);
 
   function handleSelectSection(sectionId) {
     setActiveSection(sectionId);
@@ -136,6 +257,9 @@ export default function App() {
       setWorkspaceMode("video");
     } else if (sectionId === "audio-studio") {
       setWorkspaceMode("audio");
+    }
+    if (sectionId === "job-history" || sectionId === "overview") {
+      refreshJobs();
     }
   }
 
@@ -148,7 +272,100 @@ export default function App() {
     }
   }
 
+  async function handleCancelHistoryJob(jobId) {
+    if (cancellingJobId) {
+      return;
+    }
+    setCancellingJobId(jobId);
+    try {
+      await cancelJob(jobId);
+      await refreshJobs();
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "Unable to cancel job.";
+      await refreshJobs();
+      setJobsState((prev) => ({
+        ...prev,
+        error: message,
+      }));
+    } finally {
+      setCancellingJobId(null);
+    }
+  }
+
+  async function handleDownloadHistoryJob(job) {
+    if (!job || job.status !== "completed" || !job.download_url || downloadingJobId) {
+      return;
+    }
+    setDownloadingJobId(job.id);
+    setJobsState((prev) => ({ ...prev, error: "" }));
+    try {
+      const { blob, filename } = await downloadJobOutput(
+        job.id,
+        job.output_filename || "mediflow_converted.mp4"
+      );
+      const objectUrl = URL.createObjectURL(blob);
+      try {
+        const anchor = document.createElement("a");
+        anchor.href = objectUrl;
+        anchor.download = filename;
+        document.body.appendChild(anchor);
+        anchor.click();
+        anchor.remove();
+      } finally {
+        URL.revokeObjectURL(objectUrl);
+      }
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "Unable to download MP4 output.";
+      await refreshJobs();
+      setJobsState((prev) => ({
+        ...prev,
+        error: message,
+      }));
+    } finally {
+      setDownloadingJobId(null);
+    }
+  }
+
   const pageMeta = SECTION_META[activeSection] ?? SECTION_META.overview;
+  const jobsSummary = jobsState.summary;
+  const hasConnectedJobs = jobsState.status === "loaded" && jobsSummary !== null;
+
+  const summaryCards = [
+    {
+      title: "Total jobs",
+      value: hasConnectedJobs ? String(jobsSummary.total) : "—",
+      note: hasConnectedJobs ? "Scoped to your session" : "Connect backend to load jobs",
+      tag: hasConnectedJobs ? "Live DB" : "Offline",
+      icon: Layers,
+      tone: "navy",
+    },
+    {
+      title: "Completed jobs",
+      value: hasConnectedJobs ? String(jobsSummary.completed) : "—",
+      note: hasConnectedJobs ? "Verified MP4 outputs" : "Connect backend to load jobs",
+      tag: hasConnectedJobs ? "Live DB" : "Offline",
+      icon: CheckCircle2,
+      tone: "teal",
+    },
+    {
+      title: "Processing jobs",
+      value: hasConnectedJobs
+        ? String(jobsSummary.queued + jobsSummary.validating + jobsSummary.processing)
+        : "—",
+      note: hasConnectedJobs ? "Queued or active in worker" : "Connect backend to load jobs",
+      tag: hasConnectedJobs ? "Live DB" : "Offline",
+      icon: Loader2,
+      tone: "blue",
+    },
+    {
+      title: "Failed jobs",
+      value: hasConnectedJobs ? String(jobsSummary.failed) : "—",
+      note: hasConnectedJobs ? "Validation or conversion errors" : "Connect backend to load jobs",
+      tag: hasConnectedJobs ? "Live DB" : "Offline",
+      icon: AlertTriangle,
+      tone: "slate",
+    },
+  ];
 
   return (
     <div className="app-shell">
@@ -181,7 +398,7 @@ export default function App() {
               <BackendStatus healthState={healthState} onRetry={checkHealth} />
 
               <section className="stats-grid" aria-label="Job summary overview">
-                {SUMMARY_CARDS.map((card) => (
+                {summaryCards.map((card) => (
                   <StatusCard
                     key={card.title}
                     icon={card.icon}
@@ -189,6 +406,7 @@ export default function App() {
                     value={card.value}
                     note={card.note}
                     tone={card.tone}
+                    tag={card.tag}
                   />
                 ))}
               </section>
@@ -196,6 +414,8 @@ export default function App() {
               <MediaWorkspace
                 mode={workspaceMode}
                 onModeChange={handleWorkspaceModeChange}
+                maxUploadMb={healthState.data?.capabilities?.max_upload_mb ?? 200}
+                onJobsUpdated={refreshJobs}
               />
 
               <section className="panel-card" aria-labelledby="recent-activity-heading">
@@ -205,7 +425,7 @@ export default function App() {
                       Recent Activity
                     </h2>
                     <p className="panel-subtitle">
-                      Live execution queue will populate once job processing is enabled.
+                      Recent jobs persisted in SQLite for this browser session.
                     </p>
                   </div>
                   <button
@@ -218,16 +438,54 @@ export default function App() {
                   </button>
                 </div>
 
-                <div className="empty-state">
-                  <div className="empty-state-icon" aria-hidden="true">
-                    <Clock size={22} />
+                {jobsState.items.length === 0 ? (
+                  <div className="empty-state">
+                    <div className="empty-state-icon" aria-hidden="true">
+                      <Clock size={22} />
+                    </div>
+                    <h3 className="empty-state-title">No media jobs recorded yet</h3>
+                    <p className="empty-state-copy">
+                      Submit a local video or audio file above to inspect job persistence and
+                      worker lifecycle states.
+                    </p>
                   </div>
-                  <h3 className="empty-state-title">No media jobs queued yet</h3>
-                  <p className="empty-state-copy">
-                    Summary metrics and job activity are intentionally shown as placeholders until
-                    database tracking and processing endpoints are wired in future milestones.
-                  </p>
-                </div>
+                ) : (
+                  <div className="job-list-rows">
+                    {jobsState.items.slice(0, 5).map((job) => (
+                      <div key={job.id} className="job-list-row">
+                        <div className="job-list-info">
+                          <p className="job-list-name">{job.input_filename}</p>
+                          <p className="job-list-meta">
+                            {job.media_kind.toUpperCase()} → {job.output_format} ({job.quality_preset})
+                            {job.status === "processing" ? ` • ${job.progress_percent}%` : ""}
+                            {job.status === "completed" && formatFileSizeShort(job.output_size_bytes)
+                              ? ` • ${formatFileSizeShort(job.output_size_bytes)}`
+                              : ""}
+                            {job.error_code ? ` • ${job.error_code}` : ""}
+                          </p>
+                        </div>
+                        <div className="job-list-actions">
+                          <span className={`job-status-badge status-${job.status}`}>
+                            {job.status}
+                          </span>
+                          {job.status === "completed" && job.download_url && (
+                            <button
+                              type="button"
+                              className="btn btn-primary btn-sm"
+                              onClick={() => handleDownloadHistoryJob(job)}
+                              disabled={downloadingJobId === job.id}
+                            >
+                              <Download size={13} aria-hidden="true" />
+                              <span>
+                                {downloadingJobId === job.id ? "Downloading..." : "Download"}
+                              </span>
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
               </section>
             </>
           )}
@@ -237,6 +495,8 @@ export default function App() {
               <MediaWorkspace
                 mode={workspaceMode}
                 onModeChange={handleWorkspaceModeChange}
+                maxUploadMb={healthState.data?.capabilities?.max_upload_mb ?? 200}
+                onJobsUpdated={refreshJobs}
               />
 
               <section className="panel-card" aria-labelledby="studio-guide-heading">
@@ -248,7 +508,7 @@ export default function App() {
                         : "Supported Audio Formats"}
                     </h2>
                     <p className="panel-subtitle">
-                      Format reference for upcoming Mediflow media-engine integration.
+                      Conversion format readiness in Milestone 6.3.
                     </p>
                   </div>
                 </div>
@@ -258,32 +518,23 @@ export default function App() {
                     <>
                       <div className="settings-row">
                         <div>
-                          <p className="settings-row-label">MP4 (MPEG-4 Part 14)</p>
+                          <p className="settings-row-label">MP4 (H.264 / AAC)</p>
                           <p className="settings-row-hint">
                             Broadest playback compatibility across browsers, mobile, and desktop players.
                           </p>
                         </div>
                         <span className="settings-value-pill">
-                          <Video size={12} aria-hidden="true" /> Default Video
+                          <Video size={12} aria-hidden="true" /> Active in M6.3
                         </span>
                       </div>
                       <div className="settings-row">
                         <div>
-                          <p className="settings-row-label">WebM</p>
+                          <p className="settings-row-label">WebM (VP9 / Opus)</p>
                           <p className="settings-row-hint">
-                            Open web media container tailored for streaming and browser delivery.
+                            Open web media container reserved for a later milestone.
                           </p>
                         </div>
-                        <span className="settings-value-pill">Web Optimized</span>
-                      </div>
-                      <div className="settings-row">
-                        <div>
-                          <p className="settings-row-label">MOV</p>
-                          <p className="settings-row-hint">
-                            Editing-friendly QuickTime container suited for post-production workflows.
-                          </p>
-                        </div>
-                        <span className="settings-value-pill">Studio Editing</span>
+                        <span className="settings-value-pill">Coming Later</span>
                       </div>
                     </>
                   ) : (
@@ -292,30 +543,30 @@ export default function App() {
                         <div>
                           <p className="settings-row-label">MP3</p>
                           <p className="settings-row-hint">
-                            Universal compressed audio format for podcasts, previews, and portable playback.
+                            Audio conversion formats launch in a later milestone. Local FFprobe audio inspection is available now.
                           </p>
                         </div>
                         <span className="settings-value-pill">
-                          <Music2 size={12} aria-hidden="true" /> Default Audio
+                          <Music2 size={12} aria-hidden="true" /> Coming Later
                         </span>
                       </div>
                       <div className="settings-row">
                         <div>
                           <p className="settings-row-label">WAV</p>
                           <p className="settings-row-hint">
-                            Uncompressed studio-grade PCM audio preserving full waveform fidelity.
+                            Uncompressed PCM conversion launches in a later milestone.
                           </p>
                         </div>
-                        <span className="settings-value-pill">Lossless</span>
+                        <span className="settings-value-pill">Coming Later</span>
                       </div>
                       <div className="settings-row">
                         <div>
                           <p className="settings-row-label">AAC</p>
                           <p className="settings-row-hint">
-                            Modern high-efficiency audio coding at lower bitrates.
+                            Audio-only AAC container export launches in a later milestone.
                           </p>
                         </div>
-                        <span className="settings-value-pill">High Efficiency</span>
+                        <span className="settings-value-pill">Coming Later</span>
                       </div>
                     </>
                   )}
@@ -329,35 +580,113 @@ export default function App() {
               <div className="panel-header">
                 <div>
                   <h2 id="history-heading" className="panel-title">
-                    Processing Queue &amp; Archive
+                    Session Job History
                   </h2>
                   <p className="panel-subtitle">
-                    Honest empty state — job persistence is scheduled for a future milestone.
+                    Jobs persisted in SQLite and scoped exclusively to your browser cookie.
                   </p>
                 </div>
-                <span className="status-placeholder-tag">Database Pending</span>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={refreshJobs}
+                >
+                  <RefreshCw size={14} aria-hidden="true" />
+                  <span>Refresh</span>
+                </button>
               </div>
 
-              <div className="empty-state">
-                <div className="empty-state-icon" aria-hidden="true">
-                  <FolderOpen size={24} />
+              {jobsState.error && (
+                <div className="panel-body-padded">
+                  <div className="inline-alert error" role="alert">
+                    <div className="inline-alert-content">
+                      <AlertTriangle size={18} aria-hidden="true" />
+                      <div>
+                        <p className="inline-alert-title">Unable to load job history</p>
+                        <p className="inline-alert-text">{jobsState.error}</p>
+                      </div>
+                    </div>
+                  </div>
                 </div>
-                <h3 className="empty-state-title">No job history available yet</h3>
-                <p className="empty-state-copy">
-                  Prepared jobs from this UI preview are not persisted or executed yet. Once the
-                  backend job queue and database are integrated, all video and audio tasks will
-                  appear here with live status tracking.
-                </p>
-                <div className="empty-state-action">
-                  <button
-                    type="button"
-                    className="btn btn-primary"
-                    onClick={() => handleSelectSection("overview")}
-                  >
-                    Return to Dashboard Overview
-                  </button>
+              )}
+
+              {!jobsState.error && jobsState.items.length === 0 ? (
+                <div className="empty-state">
+                  <div className="empty-state-icon" aria-hidden="true">
+                    <FolderOpen size={24} />
+                  </div>
+                  <h3 className="empty-state-title">No job history recorded yet</h3>
+                  <p className="empty-state-copy">
+                    Submit a local video file in the workspace to validate via FFprobe and convert to MP4.
+                  </p>
+                  <div className="empty-state-action">
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      onClick={() => handleSelectSection("overview")}
+                    >
+                      Return to Dashboard Overview
+                    </button>
+                  </div>
                 </div>
-              </div>
+              ) : (
+                <div className="job-list-rows">
+                  {jobsState.items.map((job) => (
+                    <div key={job.id} className="job-list-row">
+                      <div className="job-list-info">
+                        <p className="job-list-name">{job.input_filename}</p>
+                        <p className="job-list-meta">
+                          {job.id} • {job.media_kind.toUpperCase()} → {job.output_format} (
+                          {job.quality_preset})
+                          {job.status === "processing" ? ` • ${job.progress_percent}%` : ""}
+                          {job.status === "completed" && formatFileSizeShort(job.output_size_bytes)
+                            ? ` • ${formatFileSizeShort(job.output_size_bytes)}`
+                            : ""}
+                          {" "}• {formatDateTime(job.created_at)}
+                        </p>
+                        {job.error_message && (
+                          <p className="job-list-error">
+                            {job.error_code ? `${job.error_code}: ` : ""}
+                            {job.error_message}
+                          </p>
+                        )}
+                      </div>
+
+                      <div className="job-list-actions">
+                        <span className={`job-status-badge status-${job.status}`}>
+                          {job.status}
+                        </span>
+                        {job.status === "completed" && job.download_url && (
+                          <button
+                            type="button"
+                            className="btn btn-primary btn-sm"
+                            onClick={() => handleDownloadHistoryJob(job)}
+                            disabled={downloadingJobId === job.id}
+                          >
+                            <Download size={13} aria-hidden="true" />
+                            <span>
+                              {downloadingJobId === job.id ? "Downloading..." : "Download MP4"}
+                            </span>
+                          </button>
+                        )}
+                        {!isTerminalJobStatus(job.status) && (
+                          <button
+                            type="button"
+                            className="btn btn-secondary btn-sm"
+                            onClick={() => handleCancelHistoryJob(job.id)}
+                            disabled={cancellingJobId === job.id}
+                          >
+                            <X size={13} aria-hidden="true" />
+                            <span>
+                              {cancellingJobId === job.id ? "Cancelling..." : "Cancel"}
+                            </span>
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
             </section>
           )}
 
@@ -377,23 +706,32 @@ export default function App() {
                     <div className="settings-row">
                       <div>
                         <p className="settings-row-label">Active Workspace</p>
-                        <p className="settings-row-hint">Local UI preview workspace</p>
+                        <p className="settings-row-hint">Local UI workspace</p>
                       </div>
                       <span className="settings-value-pill">Studio Workspace</span>
                     </div>
                     <div className="settings-row">
                       <div>
                         <p className="settings-row-label">Backend Health Endpoint</p>
-                        <p className="settings-row-hint">FastAPI health integration</p>
+                        <p className="settings-row-hint">FastAPI readiness &amp; FFprobe check</p>
                       </div>
                       <span className="settings-value-pill">/api/health</span>
                     </div>
                     <div className="settings-row">
                       <div>
-                        <p className="settings-row-label">Job Persistence</p>
-                        <p className="settings-row-hint">Database and queue connection</p>
+                        <p className="settings-row-label">Maximum Upload Size</p>
+                        <p className="settings-row-hint">Configured backend chunked upload limit</p>
                       </div>
-                      <span className="settings-value-pill">Pending Milestone</span>
+                      <span className="settings-value-pill">
+                        {healthState.data?.capabilities?.max_upload_mb ?? 200} MB
+                      </span>
+                    </div>
+                    <div className="settings-row">
+                      <div>
+                        <p className="settings-row-label">Job Conversion &amp; Persistence</p>
+                        <p className="settings-row-hint">SQLite WAL metadata + FFmpeg MP4 engine</p>
+                      </div>
+                      <span className="settings-value-pill">Active (M6.3)</span>
                     </div>
                   </div>
                 </article>
