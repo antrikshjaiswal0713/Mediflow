@@ -164,8 +164,8 @@ def test_job_creation_rejects_invalid_inputs_and_cleans_partials(tmp_path: Path)
         )
         assert r_no_auth.status_code == 400
 
-        # Non-MP4 output formats disabled in M6.3
-        for unsupported_out in ("MOV", "WebM", "MP3", "WAV", "AAC"):
+        # Unimplemented output formats remain disabled in M6.4.3
+        for unsupported_out in ("MOV", "WebM", "WAV", "AAC"):
             r_bad_fmt = client.post(
                 "/api/jobs",
                 headers={"Origin": TRUSTED_ORIGIN},

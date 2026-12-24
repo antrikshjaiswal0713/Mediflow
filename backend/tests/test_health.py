@@ -26,7 +26,15 @@ def test_health_endpoint_reports_capabilities_without_paths(tmp_path: Path):
     assert isinstance(body["capabilities"]["ffprobe"], bool)
     assert "conversion_formats" in body["capabilities"]
     if body["capabilities"]["ffmpeg"] and body["capabilities"]["ffprobe"]:
-        assert body["capabilities"]["conversion_formats"] == {"video": ["MP4"], "audio": []}
+        assert body["capabilities"]["conversion_formats"] == {"video": ["MP4"], "audio": ["MP3"]}
+        audio_caps = body["capabilities"]["audio_capabilities"]
+        assert audio_caps["mp3"]["encoder"] == "libmp3lame"
+        assert audio_caps["mp3"]["muxer"] == "mp3"
+        assert audio_caps["mp3"]["ready"] is True
+        assert audio_caps["mp3"]["conversion_implemented"] is True
+        assert audio_caps["wav"]["encoder"] == "pcm_s16le"
+        assert audio_caps["wav"]["muxer"] == "wav"
+        assert audio_caps["wav"]["conversion_implemented"] is False
 
     serialized = str(body)
     assert str(tmp_path) not in serialized
@@ -52,3 +60,8 @@ def test_health_handles_missing_optional_tools_gracefully(tmp_path: Path):
     assert body["capabilities"]["ffmpeg"] is False
     assert body["capabilities"]["ffprobe"] is False
     assert body["capabilities"]["conversion_formats"] == {"video": [], "audio": []}
+    audio_caps = body["capabilities"]["audio_capabilities"]
+    assert audio_caps["mp3"]["ready"] is False
+    assert audio_caps["mp3"]["conversion_implemented"] is True
+    assert audio_caps["wav"]["ready"] is False
+    assert audio_caps["wav"]["conversion_implemented"] is False

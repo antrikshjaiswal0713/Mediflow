@@ -1,8 +1,8 @@
-# Mediflow — Media Processing API Contract (Milestone 6.1 – 6.3)
+# Mediflow — Media Processing API Contract (Milestone 6.1 – 6.4.3)
 
 **Implementation Status:**
-- **Implemented in M6.3:** `POST /api/jobs` (MP4 conversion enabled for local video inputs `MP4`/`MOV`/`WebM`/`MKV` with `High`/`Medium`/`Low` presets; non-MP4 outputs return `400`), `GET /api/jobs/{job_id}` (genuine `progress_percent` & `download_url` once `completed`), `GET /api/jobs/{job_id}/download` (owner-verified MP4 streaming with `404`/`409`/`410`), `POST /api/jobs/{job_id}/cancel` (snapshot-safe short transactions & live subprocess termination), `GET /api/jobs` (`created_at DESC, rowid DESC`), and `GET /api/health` dynamic `conversion_formats` discovery.
-- **Deferred to M6.4+:** `WebM` and audio conversion targets (`MP3`, `WAV`, `AAC`), plus automatic retention expiry sweeping.
+- **Implemented in M6.3 – M6.4.3:** `POST /api/jobs` enables **MP4** (video inputs `MP4`/`MOV`/`WebM`/`MKV`, default `High`) and **MP3** (audio inputs `MP3`/`WAV`/`AAC`/`M4A`/`FLAC`/`OGG` + video inputs `MP4`/`MOV`/`WebM`/`MKV` with audio, CBR `High=320k`/`Medium=192k` default/`Low=128k`; rejects missing tooling `503`), `GET /api/jobs/{job_id}`, `GET /api/jobs/{job_id}/download` (owner-verified streaming for implemented formats only via `video/mp4` / `audio/mpeg`, `400`/`404`/`409`/`410`), `POST /api/jobs/{job_id}/cancel`, `GET /api/jobs`, and `GET /api/health` (`conversion_formats`: `{"video": ["MP4"], "audio": ["MP3"]}` when ready).
+- **Deferred to M6.4.4+:** `WAV` conversion (remains disabled with `400` on admission & download), `Audio Studio` frontend UI, `WebM` conversion, `AAC` conversion, and automatic retention expiry sweeping.
 **Scope Note:** Local single-process development API only (not ready for public multi-worker production).
 **Base URL:** `http://127.0.0.1:8000`
 
@@ -20,7 +20,7 @@ All `/api/jobs*` endpoints use an `HttpOnly`, `SameSite=Lax` cookie (`mediflow_c
 
 ## 1. Capability Discovery (`GET /api/health` Extension)
 
-Existing `GET /api/health` is extended in Milestone 6.2 to report dynamically verified conversion targets alongside existing readiness fields:
+Existing `GET /api/health` reports implemented `conversion_formats` separately from installed FFmpeg encoder/muxer probes (`audio_capabilities`):
 
 ```json
 {
@@ -33,14 +33,38 @@ Existing `GET /api/health` is extended in Milestone 6.2 to report dynamically ve
     "ffmpeg": true,
     "ffprobe": true,
     "max_upload_mb": 200,
-    "max_duration_seconds": 600,
+    "max_output_mb": 250,
+    "max_duration_seconds": 600.0,
+    "max_resolution": "1920x1080",
     "conversion_formats": {
-      "video": ["MP4", "WebM"],
-      "audio": ["MP3", "WAV", "AAC"]
+      "video": ["MP4"],
+      "audio": ["MP3"]
+    },
+    "audio_capabilities": {
+      "mp3": {
+        "encoder": "libmp3lame",
+        "muxer": "mp3",
+        "encoder_available": true,
+        "muxer_available": true,
+        "ffprobe_available": true,
+        "ready": true,
+        "conversion_implemented": true
+      },
+      "wav": {
+        "encoder": "pcm_s16le",
+        "muxer": "wav",
+        "encoder_available": true,
+        "muxer_available": true,
+        "ffprobe_available": true,
+        "ready": true,
+        "conversion_implemented": false
+      }
     }
   }
 }
 ```
+
+- Notice that `conversion_formats.audio` lists `"MP3"` only when `libmp3lame`, the `mp3` muxer, and `ffprobe` are all ready, while `wav` stays excluded (`conversion_implemented: false`) even when `pcm_s16le` is installed on the host.
 
 ---
 
@@ -55,8 +79,8 @@ Creates a conversion job from a local media upload, validates limits and signatu
 | Field | Type | Required | Description |
 | :--- | :--- | :--- | :--- |
 | `file` | File | Yes | Local video (`MP4`, `MOV`, `WebM`, `MKV`) or audio (`MP3`, `WAV`, `AAC`, `M4A`, `FLAC`, `OGG`) up to `200 MiB`. |
-| `output_format` | String | Yes | One of `MP4`, `WebM`, `MP3`, `WAV`, `AAC` (must be dynamically supported). |
-| `quality_preset` | String | Yes | One of `High`, `Medium`, `Low`. |
+| `output_format` | String | Yes | Currently `MP4` or `MP3` in M6.4.3 (`WAV`, `AAC`, `WebM` are rejected upfront with `400`). |
+| `quality_preset` | String | No | One of `High`, `Medium`, `Low`. When omitted, format-aware defaults apply (`MP4 -> High`, `MP3 -> Medium`, `WAV -> High`). Explicitly supplied presets are preserved. |
 | `authorization_confirmed` | Boolean | Yes | Must be `true` confirming the user owns or is authorized to process the file. |
 
 ### Response `202 Accepted`
@@ -264,10 +288,12 @@ Returns recent jobs and aggregate status counts scoped strictly to the caller's 
 | `error_code` | Meaning |
 | :--- | :--- |
 | `INVALID_MEDIA_CONTAINER` | Uploaded file failed FFprobe inspection or container matching. |
-| `UNSUPPORTED_INPUT_FORMAT` | Uploaded extension is not a convertible video format. |
+| `UNSUPPORTED_INPUT_FORMAT` | Uploaded extension is not a supported video or audio input format for the target conversion. |
 | `NO_VIDEO_STREAM` | Video conversion requested on media lacking a non-attached video stream. |
 | `UNSUPPORTED_VIDEO_STREAM` | Primary video stream codec is unreadable or unsupported. |
 | `INVALID_VIDEO_DIMENSIONS` | Video frame width or height metadata is invalid. |
+| `NO_AUDIO_STREAM` | Audio validation found no usable non-artwork audio stream (`attached_pic` excluded). |
+| `UNSUPPORTED_AUDIO_STREAM` | Audio codec unknown, sample rate outside `8,000–384,000 Hz`, or channels outside `1–16`. |
 | `DURATION_EXCEEDED` | Input duration exceeds `MAX_MEDIA_DURATION_SECONDS`. |
 | `RESOLUTION_EXCEEDED` | Input dimensions exceed `MAX_VIDEO_WIDTH` x `MAX_VIDEO_HEIGHT`. |
 | `FFPROBE_TIMEOUT` | Pre-conversion FFprobe inspection timed out. |

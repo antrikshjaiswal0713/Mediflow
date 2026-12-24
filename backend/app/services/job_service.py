@@ -1,4 +1,5 @@
 from collections.abc import Collection, Iterable
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 import logging
 from pathlib import Path
@@ -13,7 +14,7 @@ from sqlalchemy import func, literal_column, select, update
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session, sessionmaker
 
-from app.core.config import Settings
+from app.core.config import Settings, get_tooling_readiness
 from app.db.database import session_scope
 from app.models.job import (
     ACTIVE_JOB_STATUSES,
@@ -34,8 +35,49 @@ from app.services.media_probe_service import (
 
 logger = logging.getLogger("mediflow.jobs")
 
+@dataclass(frozen=True)
+class OutputFormatMetadata:
+    """Centralized output format metadata shared by validation and downloads."""
+
+    canonical_format: str
+    media_kind: str
+    extension: str
+    mime_type: str
+    default_quality_preset: str
+    conversion_implemented: bool
+
+
+OUTPUT_FORMAT_METADATA: dict[str, OutputFormatMetadata] = {
+    "mp4": OutputFormatMetadata(
+        canonical_format="MP4",
+        media_kind="video",
+        extension=".mp4",
+        mime_type="video/mp4",
+        default_quality_preset="High",
+        conversion_implemented=True,
+    ),
+    "mp3": OutputFormatMetadata(
+        canonical_format="MP3",
+        media_kind="audio",
+        extension=".mp3",
+        mime_type="audio/mpeg",
+        default_quality_preset="Medium",
+        conversion_implemented=True,
+    ),
+    "wav": OutputFormatMetadata(
+        canonical_format="WAV",
+        media_kind="audio",
+        extension=".wav",
+        mime_type="audio/wav",
+        default_quality_preset="High",
+        conversion_implemented=False,
+    ),
+}
+
 OUTPUT_FORMAT_MAP: dict[str, tuple[str, str, str]] = {
-    "mp4": ("MP4", "video", ".mp4"),
+    key: (spec.canonical_format, spec.media_kind, spec.extension)
+    for key, spec in OUTPUT_FORMAT_METADATA.items()
+    if spec.conversion_implemented
 }
 QUALITY_PRESET_MAP: dict[str, str] = {
     "high": "High",
@@ -72,24 +114,89 @@ def validate_job_uuid(job_id: str) -> str:
     return str(parsed)
 
 
-def normalize_output_format(raw_format: str) -> tuple[str, str, str]:
+def get_output_format_metadata(raw_format: str) -> OutputFormatMetadata:
+    """Resolve centralized extension, MIME type, and defaults for a known output format."""
     key = (raw_format or "").strip().lower()
-    if key not in OUTPUT_FORMAT_MAP:
+    spec = OUTPUT_FORMAT_METADATA.get(key)
+    if spec is None:
         raise JobServiceError(
-            "Unsupported output format in Milestone 6.3. Only MP4 video conversion is enabled.",
+            "Unsupported output format. Supported metadata formats: MP4, MP3, WAV.",
             status_code=400,
         )
-    return OUTPUT_FORMAT_MAP[key]
+    return spec
 
 
-def normalize_quality_preset(raw_preset: str) -> str:
-    key = (raw_preset or "").strip().lower()
+def get_default_quality_preset(raw_format: str) -> str:
+    """Return the format-aware default quality preset (`High` for MP4/WAV, `Medium` for MP3)."""
+    return get_output_format_metadata(raw_format).default_quality_preset
+
+
+def normalize_output_format(
+    raw_format: str,
+    *,
+    require_implemented: bool = True,
+) -> tuple[str, str, str]:
+    key = (raw_format or "").strip().lower()
+    spec = OUTPUT_FORMAT_METADATA.get(key)
+    if spec is None:
+        raise JobServiceError(
+            "Unsupported output format. Enabled conversion formats: MP4, MP3.",
+            status_code=400,
+        )
+    if require_implemented and not spec.conversion_implemented:
+        raise JobServiceError(
+            (
+                f"{spec.canonical_format} conversion is not yet enabled in Milestone 6.4.3. "
+                "Enabled conversion formats: MP4, MP3."
+            ),
+            status_code=400,
+        )
+    return spec.canonical_format, spec.media_kind, spec.extension
+
+
+def ensure_output_tooling_ready(
+    canonical_output_format: str,
+    settings: Settings,
+) -> None:
+    """Reject jobs targeting an implemented format when required FFmpeg/FFprobe tooling is missing."""
+    tooling = get_tooling_readiness(settings)
+    if canonical_output_format == "MP3" and not tooling["mp3_conversion"]:
+        raise JobServiceError(
+            "MP3 conversion tooling (FFmpeg libmp3lame/mp3 and FFprobe) is currently unavailable on the server.",
+            status_code=503,
+        )
+
+
+def normalize_quality_preset(
+    raw_preset: str | None,
+    *,
+    output_format: str = "MP4",
+) -> str:
+    if raw_preset is None:
+        return get_default_quality_preset(output_format)
+    key = raw_preset.strip().lower()
     if key not in QUALITY_PRESET_MAP:
         raise JobServiceError(
             "Unsupported quality preset. Allowed: High, Medium, Low.",
             status_code=400,
         )
     return QUALITY_PRESET_MAP[key]
+
+
+def resolve_download_metadata(
+    output_format: str,
+    input_filename: str,
+    *,
+    require_implemented: bool = True,
+) -> tuple[str, str]:
+    """Return (safe_download_filename, mime_type) for a persisted job output format."""
+    spec = get_output_format_metadata(output_format)
+    if require_implemented and not spec.conversion_implemented:
+        raise JobServiceError(
+            f"Downloads for format '{spec.canonical_format}' are not available because conversion is not implemented.",
+            status_code=400,
+        )
+    return build_intended_output_filename(input_filename, spec.extension), spec.mime_type
 
 
 def build_intended_output_filename(input_filename: str, output_ext: str) -> str:
@@ -100,11 +207,14 @@ def build_intended_output_filename(input_filename: str, output_ext: str) -> str:
 
 def job_to_response(job: MediaJob) -> JobResponse:
     """Serialize MediaJob safely without ever leaking paths or owner hashes."""
-    download_url = (
-        f"/api/jobs/{job.id}/download"
-        if job.status == JobStatus.COMPLETED.value and bool(job.output_path)
-        else None
+    spec = OUTPUT_FORMAT_METADATA.get((job.output_format or "").strip().lower())
+    is_downloadable = (
+        job.status == JobStatus.COMPLETED.value
+        and bool(job.output_path)
+        and spec is not None
+        and spec.conversion_implemented
     )
+    download_url = f"/api/jobs/{job.id}/download" if is_downloadable else None
     return JobResponse(
         id=job.id,
         status=job.status,
@@ -441,8 +551,10 @@ async def stage_job_upload(
 def validate_job_request_params(
     raw_filename: str | None,
     output_format: str,
-    quality_preset: str,
+    quality_preset: str | None,
     authorization_confirmed: bool,
+    *,
+    require_implemented: bool = True,
 ) -> tuple[str, str, str, str, str, str]:
     """Validate metadata fields upfront before staging upload bytes."""
     if not authorization_confirmed:
@@ -452,8 +564,14 @@ def validate_job_request_params(
         )
 
     display_name, input_ext = extract_safe_display_filename(raw_filename)
-    canonical_output_format, target_kind, output_ext = normalize_output_format(output_format)
-    canonical_quality = normalize_quality_preset(quality_preset)
+    canonical_output_format, target_kind, output_ext = normalize_output_format(
+        output_format,
+        require_implemented=require_implemented,
+    )
+    canonical_quality = normalize_quality_preset(
+        quality_preset,
+        output_format=canonical_output_format,
+    )
 
     if input_ext in VIDEO_EXTENSIONS:
         input_media_kind = "video"

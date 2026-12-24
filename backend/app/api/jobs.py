@@ -33,9 +33,11 @@ from app.services.job_service import (
     build_intended_output_filename,
     cancel_owned_job_concurrent,
     create_job_record,
+    ensure_output_tooling_ready,
     get_owned_job,
     job_to_response,
     list_owned_jobs,
+    resolve_download_metadata,
     resolve_safe_output_file,
     stage_job_upload,
     validate_job_request_params,
@@ -67,7 +69,7 @@ async def create_media_job(
     response: Response,
     file: UploadFile = File(...),
     output_format: str = Form(...),
-    quality_preset: str = Form("High"),
+    quality_preset: str | None = Form(None),
     authorization_confirmed: bool = Form(False),
     settings: Settings = Depends(get_settings),
     session_factory: sessionmaker[Session] = Depends(get_session_factory),
@@ -88,6 +90,7 @@ async def create_media_job(
             quality_preset=quality_preset,
             authorization_confirmed=authorization_confirmed,
         )
+        ensure_output_tooling_ready(canonical_output_format, settings)
     except (JobServiceError, MediaProbeError) as exc:
         await file.close()
         raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
@@ -230,14 +233,17 @@ def download_job_output(
     settings: Settings = Depends(get_settings),
     session_factory: sessionmaker[Session] = Depends(get_session_factory),
 ) -> StreamingResponse:
-    """Stream converted MP4 output for a completed, non-expired, owner-verified job."""
+    """Stream verified converted output for a completed, non-expired, owner-verified job."""
     try:
         with session_scope(session_factory) as session:
             job = get_owned_job(session, job_id, owner_token_hash)
             job_status = job.status
             expires_at = job.expires_at
             relative_output_path = job.output_path
-            safe_download_name = build_intended_output_filename(job.input_filename, ".mp4")
+            safe_download_name, download_mime_type = resolve_download_metadata(
+                job.output_format,
+                job.input_filename,
+            )
     except JobServiceError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
 
@@ -269,6 +275,6 @@ def download_job_output(
     }
     return StreamingResponse(
         _stream_file_chunks(output_file),
-        media_type="video/mp4",
+        media_type=download_mime_type,
         headers=headers,
     )

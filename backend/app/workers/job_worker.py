@@ -14,7 +14,9 @@ from app.services.conversion_service import (
     ConversionCancelledError,
     ConversionInterruptedError,
     ConversionStepError,
+    execute_mp3_conversion_job,
     execute_mp4_conversion_job,
+    validate_audio_job_media_with_ffprobe,
     validate_job_media_with_ffprobe,
 )
 from app.services.job_service import (
@@ -537,7 +539,8 @@ class JobWorker:
                 )
                 return
 
-            if (output_format or "").upper() != "MP4":
+            canonical_output_format = (output_format or "").strip().upper()
+            if canonical_output_format not in {"MP4", "MP3"}:
                 cleanup_job_directories(
                     self._settings, job_id, remove_inputs=True, remove_work=True
                 )
@@ -545,20 +548,39 @@ class JobWorker:
                     job_id,
                     from_states=(JobStatus.VALIDATING,),
                     error_code="UNSUPPORTED_OUTPUT_FORMAT",
-                    error_message="Only MP4 output conversion is supported in Milestone 6.3.",
+                    error_message="Only MP4 and MP3 output conversions are supported in Milestone 6.4.3.",
                 )
                 return
 
             input_ext = f".{input_format.lstrip('.').lower()}" if input_format else staged_file.suffix.lower()
 
+            validated_video = None
+            validated_audio = None
             try:
-                validated = validate_job_media_with_ffprobe(
-                    staged_file,
-                    input_extension=input_ext,
-                    settings=self._settings,
-                    stop_event=self._stop_event,
-                    should_cancel=lambda: self._is_job_cancel_requested(job_id),
-                )
+                if canonical_output_format == "MP4":
+                    validated_video = validate_job_media_with_ffprobe(
+                        staged_file,
+                        input_extension=input_ext,
+                        settings=self._settings,
+                        stop_event=self._stop_event,
+                        should_cancel=lambda: self._is_job_cancel_requested(job_id),
+                    )
+                    validated_format_name = validated_video.format_name
+                    validated_duration = validated_video.duration_seconds
+                else:
+                    validated_audio = validate_audio_job_media_with_ffprobe(
+                        staged_file,
+                        input_extension=input_ext,
+                        settings=self._settings,
+                        stop_event=self._stop_event,
+                        should_cancel=lambda: self._is_job_cancel_requested(job_id),
+                    )
+                    validated_format_name = validated_audio.format_name
+                    validated_duration = (
+                        validated_audio.duration_seconds
+                        if validated_audio.duration_reliable
+                        else None
+                    )
             except ConversionInterruptedError:
                 return
             except ConversionCancelledError:
@@ -602,8 +624,8 @@ class JobWorker:
                         JobStatus.PROCESSING,
                         now=utc_now(),
                         require_not_cancelled=True,
-                        input_format=validated.format_name,
-                        duration_seconds=validated.duration_seconds,
+                        input_format=validated_format_name,
+                        duration_seconds=validated_duration,
                         progress_percent=0,
                     )
                     entered_processing = True
@@ -626,16 +648,30 @@ class JobWorker:
                     pass
 
             try:
-                completed_output = execute_mp4_conversion_job(
-                    job_id=job_id,
-                    input_file=staged_file,
-                    validated=validated,
-                    quality_preset=quality_preset,
-                    settings=self._settings,
-                    stop_event=self._stop_event,
-                    should_cancel=lambda: self._is_job_cancel_requested(job_id),
-                    on_progress=_emit_progress,
-                )
+                if canonical_output_format == "MP4":
+                    assert validated_video is not None
+                    completed_output = execute_mp4_conversion_job(
+                        job_id=job_id,
+                        input_file=staged_file,
+                        validated=validated_video,
+                        quality_preset=quality_preset,
+                        settings=self._settings,
+                        stop_event=self._stop_event,
+                        should_cancel=lambda: self._is_job_cancel_requested(job_id),
+                        on_progress=_emit_progress,
+                    )
+                else:
+                    assert validated_audio is not None
+                    completed_output = execute_mp3_conversion_job(
+                        job_id=job_id,
+                        input_file=staged_file,
+                        validated=validated_audio,
+                        quality_preset=quality_preset,
+                        settings=self._settings,
+                        stop_event=self._stop_event,
+                        should_cancel=lambda: self._is_job_cancel_requested(job_id),
+                        on_progress=_emit_progress,
+                    )
             except ConversionInterruptedError:
                 return
             except ConversionCancelledError:
@@ -665,9 +701,9 @@ class JobWorker:
                 return
 
             # M1 Finalization Order:
-            # Promote output occurred inside execute_mp4_conversion_job. Next strictly
-            # remove and verify BOTH input and work directories before committing
-            # `completed`, so no polling client ever sees `completed` with leftovers.
+            # Promote output occurred inside conversion execution. Next strictly remove
+            # and verify BOTH input and work directories before committing `completed`,
+            # so no polling client ever sees `completed` with leftovers.
             try:
                 strict_cleanup_job_directories(
                     self._settings,
@@ -704,6 +740,16 @@ class JobWorker:
             completed_committed = False
             with session_scope(self._session_factory) as session:
                 now = utc_now()
+                completion_updates: dict[str, object] = {
+                    "output_path": completed_output.relative_output_path,
+                    "output_size_bytes": completed_output.output_size_bytes,
+                    "progress_percent": 100,
+                    "completed_at": now,
+                }
+                if completed_output.verified_duration_seconds is not None:
+                    completion_updates["duration_seconds"] = (
+                        completed_output.verified_duration_seconds
+                    )
                 try:
                     transition_job_status(
                         session,
@@ -712,10 +758,7 @@ class JobWorker:
                         JobStatus.COMPLETED,
                         now=now,
                         require_not_cancelled=True,
-                        output_path=completed_output.relative_output_path,
-                        output_size_bytes=completed_output.output_size_bytes,
-                        progress_percent=100,
-                        completed_at=now,
+                        **completion_updates,
                     )
                     completed_committed = True
                 except InvalidJobTransitionError:
